@@ -1,0 +1,20 @@
+# dataset must never be committed
+data/
+*.zip
+*.csv.zip
+# large generated files
+artifacts/splits/
+models/
+*.npy
+*.pkl
+*.pt
+*.joblib
+# python / jupyter
+__pycache__/
+.ipynb_checkpoints/
+.venv/
+# latex build files
+report/*.aux
+report/*.log
+report/*.out
+report/*.pdf
