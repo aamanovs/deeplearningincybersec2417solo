@@ -1,0 +1,388 @@
+% DLC Assignment 1 - report (IEEE conference template, compile with pdfLaTeX on Overleaf)
+% Every number is a macro from generated/numbers.tex, written by the notebooks.
+% Run the notebooks, then upload the folders report/generated and report/figures to Overleaf.
+% Red ?? = notebook not run yet. Red [TODO ...] = text you must check/complete after seeing your results.
+\documentclass[conference]{IEEEtran}
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx,booktabs,xcolor,cite,amsmath}
+\usepackage[hidelinks]{hyperref}
+
+\IfFileExists{generated/numbers.tex}{\input{generated/numbers.tex}}{}
+\newcommand{\val}[1]{\ifcsname #1\endcsname\csname #1\endcsname\else\textcolor{red}{\textbf{??}}\fi}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\gentab}[1]{\IfFileExists{generated/#1.tex}{\input{generated/#1.tex}}{\textcolor{red}{run notebooks: #1}}}
+\newcommand{\genfig}[2]{\IfFileExists{figures/#1}{\includegraphics[width=#2]{figures/#1}}{\fbox{\textcolor{red}{figure \detokenize{#1} missing}}}}
+\newcommand{\repo}{\todo{https://github.com/USERNAME/DLC\_A1}}
+
+\begin{document}
+
+\title{Leakage-Free Data Preparation and MLP-Based Intrusion Detection on CIC-IDS2017}
+
+\author{\IEEEauthorblockN{\todo{Your Name}}
+\IEEEauthorblockA{Deep Learning in Cybersecurity, Assignment 1 (team of one)\\
+\todo{University}, \todo{student ID / e-mail}}}
+
+\maketitle
+
+% ---------------------------------------------------------------------------
+\begin{abstract}
+A vendor claims 99.9\,\% accuracy for a neural intrusion detection system on CIC-IDS2017. We rebuilt a
+detector on the same data with a pipeline designed to prevent information leakage. The audit found
+\val{dupRows} exact duplicate rows (\val{dupPct}\,\%), \val{confVectors} feature vectors with
+conflicting labels, invalid and negative values, and redundant columns. After deduplication, the data
+was split into independent train, validation and test sets with zero shared feature vectors, and all
+preprocessing was fitted on the training set only. A PyTorch MLP reached a test PR-AUC of
+\val{testPRAUCMLP}\,$\pm$\,\val{testAPstdMLP} over three seeds, against \val{testPRAUCHGB} for gradient
+boosting and \val{testPRAUCLR} for logistic regression. A deliberately leaky pipeline placed an exact copy
+of \val{naiveCopiesPct}\,\% of its test rows in its training set. Accuracy stayed high in every setting,
+so it does not show whether a detector is good.
+\end{abstract}
+
+% ---------------------------------------------------------------------------
+\section{Introduction}
+A network intrusion detector is judged on traffic it has never seen. On public benchmarks this is easy
+to get wrong. If the same flow, or an exact copy of it, is used both to train and to test a model, the
+test set stops measuring detection. It measures memory instead. Arp et al.~\cite{arp2022} list this
+kind of data snooping among the most common pitfalls of machine learning in security, and Kapoor and
+Narayanan~\cite{kapoor2023} show that leakage has inflated published results in many fields.
+
+CIC-IDS2017~\cite{sharafaldin2018} makes the problem worse. It contains many duplicate flows,
+contradictory labels and artefacts of the flow exporter~\cite{engelen2021}. In addition, about
+\val{attackPct}\,\% of the flows are attacks, so a model that labels everything benign already
+reaches high accuracy. A claim of 99.9\,\% accuracy therefore says little without a description of how
+the data was split and cleaned.
+
+In this work we (i)~audit the raw data, (ii)~build leakage-free splits and preprocessing, (iii)~train
+logistic regression, gradient boosting and an MLP under identical conditions, (iv)~evaluate them once
+on an untouched test set with PR-AUC as the primary metric, and (v)~measure how much a naive pipeline
+inflates the results. Code and notebooks: \repo.
+
+% ---------------------------------------------------------------------------
+\section{Data}
+We used \texttt{MachineLearningCSV.zip} (checked with \texttt{md5sum}): eight CSV files, one per capture
+session, with 78 CICFlowMeter features and a \texttt{Label} column. The task is binary
+(\texttt{BENIGN}\,=\,0, any attack\,=\,1), and the original label is kept for per-attack analysis.
+The data was used in full; it was not reduced. \todo{if you had to subsample because of RAM, say so here}
+
+\textbf{Audit.} The files contain \val{rawRows} rows. \val{emptyRows} of them are completely empty
+(trailing rows of the Thursday-morning file), which leaves \val{labelledRows} labelled flows.
+Fig.~\ref{fig:days} shows the label distribution per day and Table~\ref{tab:audit} lists the findings.
+The most important ones are:
+\begin{itemize}
+\item \val{dupRows} rows (\val{dupPct}\,\%) are exact copies of another row (all features and the label).
+\item \val{confVectors} feature vectors occur with more than one label (\val{confRows} rows), and
+\val{confBinRows} of these rows contradict each other even in the binary task.
+\item \val{nanCount} NaN and \val{infCount} Infinity values occur in \texttt{Flow Bytes/s} and
+\texttt{Flow Packets/s}. They come from flows with zero duration.
+\item \val{negCount} negative values occur in columns that cannot be negative. A value of $-1$ in
+\texttt{Init\_Win\_bytes\_*} means ``no window observed''.
+\item \val{nConst} columns are constant, and \val{nIdent} columns are identical to another column,
+including \texttt{Fwd Header Length.1}.
+\item The three web-attack labels contain a broken cp1252 en dash.
+\item Most attacks use a single destination port. Heartbleed, SQL Injection and Infiltration have
+fewer than 100 flows each.
+\end{itemize}
+
+\begin{figure}[t]
+\centering\genfig{fig_label_per_day.png}{\columnwidth}
+\caption{Benign and attack flows per capture day (log scale). Monday contains only benign traffic.}
+\label{fig:days}
+\end{figure}
+
+\begin{table}[t]
+\caption{Summary of the data audit (full table: notebook 01, Fig.~A3).}
+\label{tab:audit}
+\centering\footnotesize
+\begin{tabular}{p{0.42\columnwidth}p{0.48\columnwidth}}
+\toprule
+Finding & Consequence \\
+\midrule
+Exact duplicates (\val{dupPct}\,\%) & Copies would end up in train and test; remove before split \\
+Conflicting labels (\val{confRows} rows) & Label noise; drop all copies \\
+NaN / Infinity in rate columns & Impute (median, fitted on train) \\
+Negative values (\val{negCount}) & Clip at 0, flag for window sizes \\
+Constant / identical columns & Redundant; remove \\
+Broken label strings & Repair encoding \\
+Destination port & Shortcut feature; drop \\
+Rare classes, class imbalance & Report counts; use PR-AUC \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Most dangerous problem (Q).} The duplicates are the most dangerous problem for evaluation.
+A random split puts copies of a flow on both sides, and the model is then partly tested on rows it has
+already memorised. The effect is invisible in the final metrics, and Section~\ref{sec:leak} shows that
+it affects a large share of a naive test set. The other problems either cause errors that are easy to
+see (NaN) or affect only a few rows.
+
+\textbf{Benign-only day (Q).} Monday was recorded before any attack was launched. It gives a clean
+picture of normal traffic in the testbed, and it is useful for estimating the false-positive rate and
+for anomaly detection, where a model is trained on benign traffic only.
+
+% ---------------------------------------------------------------------------
+\section{Method}
+\subsection{Cleaning and leakage-free splits}
+The order of the steps matters, and each step is applied to the data produced by the previous one:
+\begin{enumerate}
+\item \textbf{Column removal:} the \val{nDroppedCols} duplicated columns and \texttt{Destination Port}.
+The port was dropped because several attacks in the testbed always target the same port (e.g.\
+FTP-Patator on port~21). A model that learns the port instead of the behaviour of the flow would fail
+on a real network, where the same ports carry benign traffic.
+\item \textbf{Deterministic row-wise fixes:} label repair, $\pm\infty\rightarrow$\,NaN, and negative
+values clipped at~0, with a binary flag for \texttt{Init\_Win\_bytes\_*}$=-1$. These steps use fixed
+rules and learn nothing from the data.
+\item \textbf{Deduplication:} exact duplicates are removed (\val{rowsBeforeDedup} $\rightarrow$
+\val{rowsAfterExact} rows). All copies of conflicting feature vectors are then dropped
+(\val{confRemoved} rows), because we cannot know which label is correct~\cite{engelen2021}, and
+keeping one of them would be a guess. \val{rowsAfterClean} rows remain.
+\item \textbf{Split:} 70/15/15, stratified by the original label, seed~42 (train \val{nTrain}, validation
+\val{nVal}, test \val{nTest}).
+\item \textbf{Preprocessing fitted on train only:} a scikit-learn \texttt{Pipeline} of median
+imputation, signed $\log(1+|x|)$, removal of constant features and standardisation. This leaves
+\val{nFeatModel} input features. No other feature selection is done.
+\end{enumerate}
+To verify independence, every cleaned feature vector was hashed with
+\texttt{pd.util.hash\_pandas\_object}. No hash appears in two splits: the train/validation,
+train/test and validation/test overlaps are 0/0/0 (Fig.~A5). The label is not part of the hash, so this
+check is stricter than ``no identical rows''. A split manifest (source file, row number, hash and split
+for every row) is saved in the repository, so the splits can be rebuilt exactly.
+
+\textbf{Duplicates before splitting (Q).} If duplicates were removed after splitting, each split would
+be clean on its own, but copies of the same flow could still sit in different splits. Deduplication has
+to see all the data at once, and that is only possible before the split.
+
+\textbf{Columns before deduplication (Q).} Two flows that differ only in a removed column become
+identical once that column is gone. If \texttt{Destination Port} were dropped after deduplication,
+these new copies would survive, and the split could put them in train and test. For the same reason,
+the value fixes in step~2 come before deduplication.
+
+\textbf{Learned vs.\ fixed steps (Q).} The imputer (medians), the variance filter (which columns are
+constant) and the scaler (means and standard deviations) learn from the data. The label repair, the
+clipping, the flags and the log transform are fixed rules. A step that learns must see only the
+training set. Otherwise statistics of the test set enter the model, and the test set is no longer
+unseen. Fixed rules can be applied to every split because they contain no information about any
+split.
+
+\subsection{Models}
+\textbf{Baselines.} We trained logistic regression and \texttt{HistGradientBoostingClassifier}
+(HGB)~\cite{ke2017}, both with balanced class weights, on the same arrays as the MLP. Hyperparameters
+were tuned by validation PR-AUC on a stratified subsample of \val{tuneN} training rows. The final
+models were retrained on the full training set (Table~\ref{tab:search}). The selected values were
+$C=\val{bestLrC}$ for logistic regression, and a learning rate of \val{bestHgbLr} with
+\val{bestHgbLeaves} leaves for HGB. HGB chooses the number of trees by early stopping on an internal
+10\,\% slice of the \emph{training} data. Each baseline answers a question that the MLP alone cannot:
+logistic regression shows how much of the task is linearly separable, and HGB shows what a strong
+tabular model reaches at much lower cost.
+Tree ensembles work well on flow features (Q) because these features are heterogeneous and
+heavy-tailed, and attacks are often separated by simple thresholds (packet counts, window sizes).
+Trees learn such thresholds directly and are insensitive to scaling~\cite{grinsztajn2022}.
+
+\begin{table}[t]
+\caption{Hyperparameter search: every value tried and its validation PR-AUC.}
+\label{tab:search}
+\centering\footnotesize\gentab{tab_baseline_search}
+\end{table}
+
+\textbf{MLP.} The network has an input layer of \val{nFeatModel} features, then hidden layers of
+256, 128 and 64 units with ReLU and dropout~0.2, and one output logit (\val{mlpParams} parameters). It
+is written in PyTorch~\cite{paszke2019} with our own training loop: Adam (learning rate $10^{-3}$,
+weight decay $10^{-5}$), batch size 2048, at most 30 epochs, and early stopping with a patience of 5
+epochs on validation PR-AUC, keeping the best checkpoint. Class imbalance is handled with
+\texttt{BCEWithLogitsLoss(pos\_weight)} and
+$\texttt{pos\_weight}=N_\text{benign}/N_\text{attack}=\val{posWeight}$, computed on the training
+set.
+
+\textbf{pos\_weight (Q).} \texttt{pos\_weight} multiplies the loss term of every attack example. With the
+ratio above, the two classes contribute equal total loss, so the model cannot reach a low loss by
+predicting ``benign'' for everything. We preferred it to a weighted sampler because every benign flow
+is still seen in every epoch, and no attack flow is repeated.
+
+\textbf{Early stopping (Q).} The epoch at which training stops is a hyperparameter. Choosing it on the
+test set would tune the model to the test set, and the reported score would then be optimistic.
+The validation set exists for this purpose.
+
+The final configuration was trained with seeds 42, 43 and 44. Fig.~\ref{fig:curves} shows the learning
+curves. The validation PR-AUC was \val{mlpValAPmean}\,$\pm$\,\val{mlpValAPstd} (mean $\pm$ std).
+Training took \val{mlpTrainS}\,s per seed on \todo{CPU model, cores, RAM}.
+
+\textbf{Seed variation (Q).} \todo{Compare the std across seeds with the PR-AUC gap between the MLP and
+HGB. If the gap is smaller than about 2 std, the difference between the models is not meaningful.}
+
+\begin{figure}[t]
+\centering\genfig{fig_learning_curves.png}{\columnwidth}
+\caption{MLP learning curves for three seeds. Left: weighted BCE loss on train (solid) and validation
+(dashed). Right: validation PR-AUC, the early-stopping criterion.}
+\label{fig:curves}
+\end{figure}
+
+% ---------------------------------------------------------------------------
+\section{Results}
+For each model, the threshold that maximises F1 on the validation set was applied unchanged to the
+test set. The best model was chosen by \emph{validation} PR-AUC (\val{bestModel}). The test set was
+scored once, in one notebook cell. Table~\ref{tab:test} gives the results.
+
+\begin{table*}[t]
+\caption{Test-set results. The MLP is mean$\pm$std over 3 seeds. Times measured on the same CPU;
+inference time is for a batch of 10{,}000 flows.}
+\label{tab:test}
+\centering\footnotesize\resizebox{\textwidth}{!}{\gentab{tab_test_metrics}}
+\end{table*}
+
+\todo{2--3 sentences: which model has the highest PR-AUC and F1, and how large the gaps are; whether
+the MLP beats HGB by more than its seed variation. Use the numbers in Table~\ref{tab:test}.}
+HGB needed \val{trainHGB}\,s to train, against \val{trainMLP}\,s per seed for the MLP, and its
+inference time was \val{inferHGB}\,ms per 10{,}000 flows, against \val{inferMLP}\,ms for the MLP.
+\todo{state whether the MLP is worth its cost}
+
+Fig.~\ref{fig:cm} shows the confusion matrix of \val{bestModel}, and Table~\ref{tab:perlabel} shows its
+recall per attack label. Heartbleed, SQL Injection and Infiltration have only a few test examples, so
+they are reported as counts and we draw no conclusions from them.
+
+\begin{figure}[t]
+\centering\genfig{fig_confusion_matrix.png}{0.7\columnwidth}
+\caption{Test confusion matrix of the best model (chosen on validation).}
+\label{fig:cm}
+\end{figure}
+
+\begin{table}[t]
+\caption{Test recall per attack label of the best model, with counts.}
+\label{tab:perlabel}
+\centering\footnotesize\gentab{tab_per_label}
+\end{table}
+
+\textbf{Error analysis.} The best model produced \val{nFN} false negatives and \val{nFP} false positives.
+We inspected the ten lowest-scored missed attacks and the ten highest-scored false alarms
+(notebook~05). \todo{Which families are missed (likely candidates: Infiltration, Bot, web attacks,
+slow DoS)? What do the missed flows share? E.g.\ short flows with few packets, or window sizes and byte
+counts that look like benign web traffic. On which days are the false alarms?}
+
+\textbf{Why PR-AUC (Q).} Attacks are the minority class, so accuracy is dominated by benign flows: a
+model that predicts ``benign'' for everything already reaches about \val{attackPct}\,\% error.
+ROC-AUC weights the false-positive rate by the very large number of benign flows, so even a weak
+detector scores high. Precision, and hence PR-AUC, falls quickly when false alarms grow relative to
+true detections, which is what a SOC experiences~\cite{saito2015}.
+
+\textbf{False alarms per day (Q).} The best model has an FPR of
+\val{bestFPRpct}\,\%. For a SOC that sees $10^6$ flows per
+day, which are almost all benign, this gives about \val{alarmsBest} false alarms per day.
+\todo{one sentence: is this manageable for analysts?}
+
+\textbf{The vendor's claim (Q).} Our best model also reaches an accuracy of \val{bestAccuracy}, yet
+they still miss whole attack families and raise thousands of false alarms per day. A 99.9\,\% accuracy
+figure gives neither the false-alarm rate nor the recall per attack, and without the split procedure it
+may be inflated by duplicates (Section~\ref{sec:leak}). The claim is therefore not meaningful on its own.
+The vendor should report PR-AUC, FPR and recall per attack on a deduplicated split.
+
+% ---------------------------------------------------------------------------
+\section{Leakage Experiment}\label{sec:leak}
+We built a deliberately naive pipeline: no deduplication, imputer and scaler fitted on all rows, and a
+random split of the raw rows. Everything else was kept the same (columns, fixes, HGB hyperparameters,
+threshold rule), so any difference in the results comes from leakage alone. In the naive test set,
+\val{naiveCopies} of \val{naiveTest} rows (\val{naiveCopiesPct}\,\%) have an exact copy (same features
+and label) in the naive training set, and \val{naiveCopiesAttackPct}\,\% of the attack rows do.
+Table~\ref{tab:leak} compares the two pipelines.
+
+\begin{table}[t]
+\caption{The same HGB model trained with the naive (leaky) and the clean pipeline, each on its own test set.}
+\label{tab:leak}
+\centering\footnotesize\gentab{tab_leakage}
+\end{table}
+
+The naive numbers are higher because many naive test rows are copies of training rows. For these rows
+the model only has to recall a label it has already seen, not generalise to new traffic. In addition,
+the scaler and imputer have seen the test rows. The naive test set is therefore easier than real
+traffic, and its scores measure memorisation. They must not be reported as detection performance.
+\todo{Which metric changed most? Usually the ERROR metrics change most in relative terms (FPR, 1$-$recall,
+1$-$precision), because the duplicated rows are the easy, frequent flows. Accuracy and ROC-AUC barely
+move because they are already near 1. Name the metric and give the numbers.}
+
+\textbf{Detecting leakage in someone else's paper (Q).} A reviewer can check whether the paper reports
+deduplication and the order of the steps. They can re-split the public data and count the test rows
+that have a copy in the training set, retrain with a deduplicated split and compare the results, and
+treat near-perfect accuracy on CIC-IDS2017 or a missing split description as warning signs.
+
+% ---------------------------------------------------------------------------
+\section{Discussion and Limitations}
+\begin{itemize}
+\item \textbf{Same-distribution test set.} All splits come from the same five days and the same testbed.
+The results say nothing about traffic from another network or about new attack types. A split by day or
+by attack would be harder and more realistic.
+\item \textbf{Label noise remains.} We removed contradictory duplicates, but we did not relabel the data
+with the corrected version of Engelen et al.~\cite{engelen2021}. Some test labels are therefore wrong.
+\item \textbf{Rare classes.} Heartbleed, SQL Injection and Infiltration have too few test examples for
+reliable per-class metrics.
+\item \textbf{Near-duplicates.} Our checks cover exact copies only. Flows from the same attack script can
+be almost identical, so some of the attack performance may still reflect memorisation.
+\item \textbf{Limited tuning.} The MLP architecture was fixed and not searched, and the baselines were
+tuned on a subsample.
+\item \textbf{Clipping and flags.} Negative values were treated with fixed rules. Another treatment could
+change the results slightly.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Conclusion}
+After deduplication and leakage-free splitting, \val{bestModel} detects most CIC-IDS2017 attacks
+with a test PR-AUC of \val{bestPRAUC}, but it misses \todo{families} and produces about
+\val{alarmsBest} false alarms per million flows. The MLP \todo{does / does not} justify its extra cost
+over gradient boosting. A naive pipeline tests on copies of its training rows for
+\val{naiveCopiesPct}\,\% of its test set. The vendor's 99.9\,\% accuracy is therefore no evidence of
+quality: the company should ask for PR-AUC, FPR and per-attack recall on a deduplicated, independent
+split.
+
+% ---------------------------------------------------------------------------
+\begin{thebibliography}{9}
+\bibitem{sharafaldin2018} I. Sharafaldin, A. H. Lashkari, and A. A. Ghorbani, ``Toward generating a new
+intrusion detection dataset and intrusion traffic characterization,'' in \emph{Proc. ICISSP}, 2018, pp. 108--116.
+\bibitem{engelen2021} G. Engelen, V. Rimmer, and W. Joosen, ``Troubleshooting an intrusion detection
+dataset: the CICIDS2017 case study,'' in \emph{Proc. IEEE Security and Privacy Workshops (SPW)}, 2021, pp. 7--12.
+\bibitem{arp2022} D. Arp \emph{et al.}, ``Dos and don'ts of machine learning in computer security,'' in
+\emph{Proc. USENIX Security Symposium}, 2022, pp. 3971--3988.
+\bibitem{kapoor2023} S. Kapoor and A. Narayanan, ``Leakage and the reproducibility crisis in machine-learning-based
+science,'' \emph{Patterns}, vol. 4, no. 9, 2023.
+\bibitem{saito2015} T. Saito and M. Rehmsmeier, ``The precision-recall plot is more informative than the ROC plot when
+evaluating binary classifiers on imbalanced datasets,'' \emph{PLoS ONE}, vol. 10, no. 3, 2015.
+\bibitem{grinsztajn2022} L. Grinsztajn, E. Oyallon, and G. Varoquaux, ``Why do tree-based models still outperform deep
+learning on typical tabular data?'' in \emph{NeurIPS Datasets and Benchmarks}, 2022.
+\bibitem{ke2017} G. Ke \emph{et al.}, ``LightGBM: A highly efficient gradient boosting decision tree,'' in
+\emph{Proc. NeurIPS}, 2017.
+\bibitem{paszke2019} A. Paszke \emph{et al.}, ``PyTorch: An imperative style, high-performance deep learning library,''
+in \emph{Proc. NeurIPS}, 2019.
+\bibitem{pedregosa2011} F. Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{JMLR},
+vol. 12, pp. 2825--2830, 2011.
+\end{thebibliography}
+
+% ---------------------------------------------------------------------------
+\clearpage
+\appendices
+\section{Evidence (screenshots)}
+Every screenshot shows the code cell, its output and the execution counter.
+\todo{Insert screenshots with \texttt{\textbackslash includegraphics}. Suggested list:}
+\begin{itemize}
+\item Fig. A1. Task 1: label distribution per day (nb 01, §1.2).
+\item Fig. A2. Task 1: cell counting duplicates and conflicting labels (nb 01, §1.3).
+\item Fig. A3. Task 1: final audit table (nb 01, §1.8).
+\item Fig. A4. Task 2: row counts before and after deduplication (nb 02, §2.3).
+\item Fig. A5. Task 2: preprocessing pipeline, fit on train / transform on val and test (nb 02, §2.5).
+\item Fig. A6. Task 2: overlap check 0\,/\,0\,/\,0 (nb 02, §2.6).
+\item Fig. A7. Task 2: split sizes and label counts per split (nb 02, §2.4).
+\item Fig. A8--A9. Task 3: search loops and tables for logistic regression and HGB (nb 03).
+\item Fig. A10--A14. Task 4: model class, training loop, learning curves, three seeds, cost (nb 04).
+\item Fig. A15--A17. Task 5: test evaluation cell and table, confusion matrix, per-label recall (nb 05).
+\item Fig. A18--A20. Task 6: naive pipeline code, copies count, naive vs clean table (nb 06).
+\end{itemize}
+
+\section{Contribution Statement and Disclosure}
+\textbf{Contribution.} Single-member team: \todo{name} carried out all parts of the work (data audit,
+cleaning, models, evaluation, report). Commits: \todo{list commit hashes, e.g.\ \texttt{a1b2c3d} audit,
+\dots}.
+
+\textbf{Reused code, data and models.} The data is CIC-IDS2017 MachineLearningCSV~\cite{sharafaldin2018}.
+Libraries: PyTorch~\cite{paszke2019}, scikit-learn~\cite{pedregosa2011}, pandas, NumPy, matplotlib.
+No pretrained models were used.
+
+\textbf{Generative AI.} \todo{Only if the instructor allowed it. Be specific and truthful, e.g.:
+``Claude (Anthropic) was used to draft the notebook code and the structure of this report. I ran all
+notebooks myself, checked every number against the outputs, and verified the leakage checks
+(0/0/0 overlap, duplicate counts) myself.''}
+
+\end{document}
