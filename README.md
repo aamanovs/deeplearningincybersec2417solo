@@ -81,10 +81,10 @@ The synthetic numbers mean nothing. Delete `artifacts/ models/ results/` before 
 
 | | |
 |---|---|
-| CPU | *fill in (e.g. Intel i5-1135G7, 4 cores / 8 threads)* |
-| RAM | *fill in* |
+| CPU | Apple Silicon M1|
+| RAM | 8gb |
 | GPU | none (CPU only) |
-| OS | *fill in* |
+| OS | MacOS |
 | Total run time | *fill in* |
 
 ## 6. Report
